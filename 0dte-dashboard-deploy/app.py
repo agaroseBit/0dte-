@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -108,8 +109,13 @@ def _pick_symbol(symbol: str) -> None:
 @st.cache_data(ttl=300, show_spinner=False)
 def get_expirations(symbol: str) -> list[str]:
     """标的全部期权到期日（升序），缓存 5 分钟。"""
-    expirations = _retry(lambda: yf.Ticker(symbol).options)
-    return sorted(str(item) for item in expirations) if expirations else []
+    def fetch():
+        expirations = yf.Ticker(symbol).options
+        if not expirations:
+            raise RuntimeError("Yahoo 返回空到期日列表；不能据此判断标的没有期权。")
+        return sorted(str(item) for item in expirations)
+    # 空结果也参与有限重试；异常不会作为成功结果缓存 5 分钟。
+    return _retry(fetch)
 
 
 def _fetch_spot(symbol: str) -> float | None:
@@ -174,7 +180,12 @@ def _clean_frame(frame: pd.DataFrame) -> pd.DataFrame:
 @st.cache_data(ttl=60, show_spinner=False)
 def get_chain(symbol: str, expiration: str):
     """指定到期日的看涨 / 看跌期权链，数值化并按行权价排序，缓存 60 秒。"""
-    chain = _retry(lambda: yf.Ticker(symbol).option_chain(expiration))
+    def fetch():
+        chain = yf.Ticker(symbol).option_chain(expiration)
+        if chain.calls is None or chain.puts is None or (chain.calls.empty and chain.puts.empty):
+            raise RuntimeError("Yahoo 返回空期权链，请稍后重试。")
+        return chain
+    chain = _retry(fetch)
     return _clean_frame(chain.calls), _clean_frame(chain.puts), datetime.now(MARKET_TZ).isoformat()
 
 
@@ -451,6 +462,11 @@ def main() -> None:
                 width="stretch",
             )
         st.caption("以上为常用 0DTE 标的，点按钮即可切换。")
+        st.divider()
+        if st.button("🔄 刷新数据", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+        st.caption("刷新会清空缓存并重新请求 Yahoo，短时间内频繁点击容易触发限流。")
 
     symbol = (st.session_state.get("symbol") or "").strip().upper()
     if not symbol:
@@ -461,8 +477,12 @@ def main() -> None:
         try:
             expirations = get_expirations(symbol)
         except Exception as exc:  # noqa: BLE001
-            st.error(f"获取到期日失败：{exc}")
-            st.info("Yahoo 可能临时限流，或该代码没有期权。稍后点「刷新数据」重试，或换一个标的。")
+            logging.exception("Failed to fetch Yahoo option expirations for %s", symbol)
+            st.error(f"暂时无法获取 {symbol} 的期权到期日。")
+            st.info("可能是数据源空响应、限流、云端网络访问失败，或代码不支持期权。请等几分钟后用左侧「刷新数据」重试；此提示不代表标的一定没有期权。")
+            with st.expander("查看诊断信息"):
+                st.code(f"标的：{symbol}\nyfinance：{yf.__version__}\n错误：{type(exc).__name__}: {exc}")
+                st.caption("若本地正常而云端持续失败，请查看右下角 Manage app 中的运行日志，以确认数据源响应。")
             st.stop()
 
     if not expirations:
@@ -494,11 +514,6 @@ def main() -> None:
             value=3.0,
             step=0.5,
         )
-        st.divider()
-        if st.button("🔄 刷新数据", width="stretch"):
-            st.cache_data.clear()
-            st.rerun()
-        st.caption("刷新会清空缓存并重新请求 Yahoo，短时间内频繁点击容易触发限流。")
 
     with st.spinner(f"正在拉取 {symbol} {expiration} 的期权链…"):
         try:
